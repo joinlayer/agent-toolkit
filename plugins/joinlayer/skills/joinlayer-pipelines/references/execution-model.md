@@ -29,7 +29,7 @@ Generate an opaque key of 8–128 safe characters for each intended mutation. Re
 
 ## Checkpoints
 
-Use `checkpoint_mode=resume`. A resumed run continues from durable progress saved after successful target writes. Never clear or bypass a checkpoint to make an error disappear. Escalate when recovery would intentionally skip source history or duplicate target writes.
+Use `checkpoint_mode=resume` with `start_pipeline`. A resumed run continues from durable progress saved after successful target writes. Never clear or bypass a checkpoint to make an error disappear, and never call the checkpoint delete endpoint. When the user explicitly accepts that already delivered rows may be delivered again, use `restart_pipeline_from_current` instead of `start_pipeline`. Escalate when recovery would intentionally skip source history or duplicate target writes.
 
 For `realtime_with_backfill`, verify that the returned group contains a
 `realtime` child immediately as well as `backfill_chunk` children. Realtime may

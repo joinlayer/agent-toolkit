@@ -19,9 +19,12 @@ Call `get_workspace_capacity` before execution and when a run is queued or throt
 
 Do not repeatedly start runs against a hard blocker. Ask the user to stop competing work, reduce the operation, wait for period reset, or change plan/capacity according to the returned remediation.
 
+A capacity error keeps the API error shape: `error.code`, `error.message`, and `error.details.dimension` for the limiting dimension. When `error.details.checkout_url` is present, show that exact JoinLayer link to the workspace owner. Do not invent a plan, price, or provider, and do not rewrite the link into a Paddle or Creem URL. Billing stays a browser action for the owner. When `checkout_url` is absent, explain the code and message. `checkout_status` of `billing_checkout_unavailable` means checkout is not configured. `billing_plan_change_required` means the workspace already has a provider subscription, so the owner changes the plan in Billing and JoinLayer does not open a new checkout. Do not replace either state with an external payment URL. A queued run, including `waiting_for_worker_capacity`, is not a capacity block and has no checkout link. Operators, viewers, and other callers without billing permission receive the same explanation and no checkout link.
+
 ## Recovery
 
 - Resume from the durable checkpoint after transient worker/network failure.
+- Restart from the current source position only with `restart_pipeline_from_current` after the user accepts that already delivered rows may be delivered again. Do not call the checkpoint delete endpoint or invent an API request.
 - Treat repeated deterministic data failures as configuration incidents, not retryable infrastructure errors.
 - Stop an active run before changing configuration when required by validation.
 - Explain whether a stop is graceful and whether a future resume preserves progress.

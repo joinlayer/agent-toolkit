@@ -404,6 +404,8 @@ class ContractTests(unittest.TestCase):
     def test_start_contract_cannot_discard_checkpoint(self) -> None:
         with self.assertRaises(ValidationError):
             StartRunOptions(mode="realtime", checkpoint_mode="restart")
+        with self.assertRaises(ValidationError):
+            StartRunOptions(mode="realtime", checkpoint_mode="current")
 
     def test_start_contract_matches_api_retry_limits(self) -> None:
         standard = StartRunOptions(mode="realtime")
@@ -412,6 +414,27 @@ class ContractTests(unittest.TestCase):
             StartRunOptions(mode="realtime", max_retries=6)
         with self.assertRaises(ValidationError):
             StartRunOptions(mode="realtime", retry_backoff_ms=30001)
+
+    def test_deletion_tools_have_no_secret_fields_or_raw_delete_path(self) -> None:
+        server = create_server(settings(), FakeAPI())
+        for name in (
+            "request_pipeline_deletion",
+            "get_pipeline_deletion_status",
+            "request_connection_deletion",
+            "get_connection_deletion_status",
+        ):
+            tool = server._tool_manager.get_tool(name)
+            self.assertIsNotNone(tool, name)
+            assert tool is not None
+            rendered = json.dumps(tool.parameters).lower()
+            for forbidden in ("password", "service_account_json", "config", "secret"):
+                self.assertNotIn(forbidden, rendered, name)
+            self.assertNotIn("delete", rendered)
+        source = inspect.getsource(create_server)
+        self.assertNotRegex(source, r'call\(\s*"DELETE",\s*f?"/pipelines/')
+        self.assertNotRegex(source, r'call\(\s*"DELETE",\s*f?"/connections/')
+        self.assertIn("/agent-pipeline-deletion-requests", source)
+        self.assertIn("/agent-connection-deletion-requests", source)
 
     def test_connection_setup_contract_rejects_unknown_and_long_lived_sessions(self) -> None:
         setup = ConnectionSetupDraft(name="Orders source", connection_type="postgres_cdc", config_template={"host": "db.internal"})
@@ -429,6 +452,7 @@ class ContractTests(unittest.TestCase):
             "update_pipeline_draft": ("pipeline", {"name", "source_connection_id", "target_connection_id", "target_write_strategy"}),
             "request_run_start_approval": ("options", {"mode", "checkpoint_mode", "max_retries"}),
             "start_pipeline": ("options", {"mode", "checkpoint_mode", "max_retries"}),
+            "restart_pipeline_from_current": ("options", {"mode", "max_retries"}),
             "list_activity": ("query", {"status", "mode", "pipeline", "period", "limit", "offset"}),
         }
         for tool_name in TOOL_SCOPES:
@@ -502,6 +526,12 @@ class ContractTests(unittest.TestCase):
                     "list_activity",
                     "diagnose_run_failure",
                     "get_usage_report",
+                    "get_pipeline_deletion_status",
+                    "get_connection_deletion_status",
+                    "list_workspace_members",
+                    "get_workspace_member",
+                    "list_workspace_invites",
+                    "get_workspace_creation_handoff",
                 )
             },
             **{
@@ -510,13 +540,13 @@ class ContractTests(unittest.TestCase):
             },
             **{
                 name: (False, False, True, False)
-                for name in ("create_connection_setup", "create_pipeline_draft", "request_run_start_approval", "request_run_stop_approval")
+                for name in ("create_connection_setup", "create_pipeline_draft", "request_run_start_approval", "request_run_stop_approval", "request_pipeline_deletion", "request_connection_deletion", "create_workspace_invite")
             },
             **{
                 name: (False, True, True, False)
-                for name in ("cancel_connection_setup", "update_pipeline_draft", "cancel_agent_approval")
+                for name in ("cancel_connection_setup", "update_pipeline_draft", "cancel_agent_approval", "revoke_workspace_invite", "update_workspace_member_role", "remove_workspace_member")
             },
-            **{name: (False, True, True, True) for name in ("start_pipeline", "stop_run")},
+            **{name: (False, True,True, True) for name in ("start_pipeline", "restart_pipeline_from_current", "stop_run")},
             "validate_pipeline": (False, False, False, True),
         }
         self.assertEqual(set(expected), set(TOOL_SCOPES))
@@ -1133,6 +1163,16 @@ class MCPProtocolTests(unittest.TestCase):
             self.assertEqual(tool["securitySchemes"], expected)
             self.assertEqual(tool["_meta"]["securitySchemes"], expected)
             Draft202012Validator.check_schema(tool["inputSchema"])
+        forbidden_fields = {"password", "verification_code", "session_token"}
+        for tool in tools:
+            schema_text = json.dumps(tool.get("inputSchema", {}))
+            for field in forbidden_fields:
+                self.assertNotIn(f'"{field}"', schema_text, f"{tool['name']} schema includes {field}")
+        invite_schema = next(tool for tool in tools if tool["name"] == "create_workspace_invite")["inputSchema"]
+        self.assertEqual(set(invite_schema.get("required", [])), {"email", "role", "idempotency_key"})
+        handoff_schema = next(tool for tool in tools if tool["name"] == "get_workspace_creation_handoff")["inputSchema"]
+        self.assertNotIn("workspace_id", json.dumps(handoff_schema))
+        self.assertNotIn("org_id", json.dumps(handoff_schema))
         pipeline_schema = next(tool for tool in tools if tool["name"] == "create_pipeline_draft")["inputSchema"]["properties"]["pipeline"]
         transform_schema = pipeline_schema["properties"]["transforms"]["items"]
         validator = Draft202012Validator(transform_schema)
@@ -1877,6 +1917,81 @@ class MCPProtocolTests(unittest.TestCase):
             [("GET", "/connections/conn_demo/catalog/schemas"), ("GET", "/connections/conn_demo/catalog/tables")],
         )
         self.assertEqual(api.request.await_args_list[1].kwargs["params"], {"schema": "public"})
+
+    def test_pipeline_deletion_request_returns_confirmation_without_secret_fields(self) -> None:
+        class DeletionAPI(FakeAPI):
+            async def _request(self, _token, method, path, **kwargs):
+                if method == "POST" and path == "/agent-pipeline-deletion-requests":
+                    return {
+                        "request": {
+                            "id": "adel_1",
+                            "resource_type": "pipeline",
+                            "resource_id": "pipe_idle",
+                            "resource_name": "Orders sync",
+                            "resource_kind": "pipeline",
+                            "revision": "2026-12-28T09:00:00Z",
+                            "status": "pending",
+                            "consequence": "Deleting this pipeline stops future runs.",
+                            "confirmation_url": "https://app.example/deletions/confirm?workspace=org-demo#token=jld_secret",
+                            "expires_at": "2026-12-28T09:15:00Z",
+                        }
+                    }
+                return await super()._request(_token, method, path, **kwargs)
+
+        api = DeletionAPI({
+            "active": True,
+            "resource": "https://mcp.example.com/mcp",
+            "client_id": "https://client.example/client.json",
+            "api_token": "jli_" + "i" * 64,
+            "agent_id": "agt_demo",
+            "grant_id": "ogr_demo",
+            "user_id": "user_demo",
+            "org_id": "org-demo",
+            "scope": "pipelines:write",
+            "expires_at": int(time.time()) + 300,
+        })
+        configured = settings(max_response_bytes=64 * 1024)
+        server = create_server(configured, api)
+        app = GatewayGuard(
+            create_streamable_http_app(server, configured),
+            configured,
+            OAuthTokenVerifier(api, configured.public_url + "/mcp"),
+        )
+        request_meta = {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": {"name": "deletion-contract-test", "version": "1"},
+        }
+        headers = {
+            "Authorization": "Bearer " + "jlo_at_" + "a" * 64,
+            "Accept": "application/json, text/event-stream",
+            "Origin": "https://mcp.example.com",
+            "MCP-Protocol-Version": "2026-07-28",
+            "Mcp-Method": "tools/call",
+            "Mcp-Name": "request_pipeline_deletion",
+        }
+        with TestClient(app, base_url="https://mcp.example.com") as client:
+            response = client.post(
+                "/mcp",
+                headers=headers,
+                json={
+                    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": {
+                        "name": "request_pipeline_deletion",
+                        "arguments": {"pipeline_id": "pipe_idle", "idempotency_key": "delete-pipe-1"},
+                        "_meta": request_meta,
+                    },
+                },
+            )
+        self.assertEqual(response.status_code, 200, response.text)
+        payload = response.json()["result"]["structuredContent"]["request"]
+        rendered = json.dumps(payload).lower()
+        for forbidden in ("password", "service_account_json", '"config"'):
+            self.assertNotIn(forbidden, rendered)
+        self.assertIn("confirmation_url", payload)
+        self.assertIn("expires_at", payload)
+        api.request.assert_awaited()
+        self.assertEqual(api.request.await_args.args[1:3], ("POST", "/agent-pipeline-deletion-requests"))
 
     def test_create_pipeline_draft_round_trips_canonical_write_and_policy_fields(self) -> None:
         api = PipelineDraftAPI({
@@ -2679,6 +2794,138 @@ class ResubmittablePipelineDraftTests(unittest.TestCase):
         self.assertEqual(unrepresentable["draft_error"]["code"], "draft_not_resubmittable")
         self.assertEqual(unrepresentable["name"], "Orders")
         self.assertIn("runtime_summary", unrepresentable)
+
+
+    def test_restart_from_current_is_separate_from_start_pipeline(self) -> None:
+        server = create_server(settings(), FakeAPI())
+        start = server._tool_manager.get_tool("start_pipeline")
+        restart = server._tool_manager.get_tool("restart_pipeline_from_current")
+        self.assertIsNotNone(start)
+        self.assertIsNotNone(restart)
+        assert start is not None and restart is not None
+        self.assertIn("resume", json.dumps(start.parameters))
+        self.assertNotIn("restart", json.dumps(start.parameters["properties"]["options"]))
+        self.assertIn("already delivered rows may be delivered again", restart.description.lower())
+        self.assertNotIn("checkpoint_mode", json.dumps(restart.parameters))
+
+    def test_skill_and_diagnose_prompt_name_restart_tool(self) -> None:
+        root = Path(__file__).resolve().parents[2]
+        skill = (root / "skills/joinlayer-pipelines/SKILL.md").read_text()
+        capabilities = (root / "skills/joinlayer-pipelines/references/product-capabilities.md").read_text()
+        operations = (root / "skills/joinlayer-pipelines/references/operations.md").read_text()
+        for text in (skill, capabilities, operations):
+            self.assertIn("restart_pipeline_from_current", text)
+        self.assertIn("checkpoint delete endpoint", skill)
+        self.assertIn("improvised API call", skill)
+        server = create_server(settings(), FakeAPI())
+        prompt = server._prompt_manager.get_prompt("diagnose_failed_run")
+        self.assertIsNotNone(prompt)
+        rendered = prompt.fn("run_demo") if hasattr(prompt, "fn") else ""
+        if not rendered:
+            rendered = str(prompt)
+        self.assertIn("restart_pipeline_from_current", rendered)
+        self.assertIn("checkpoint delete endpoint", rendered)
+        self.assertIn("improvised API call", rendered)
+
+
+class RestartFromCurrentGatewayTests(unittest.IsolatedAsyncioTestCase):
+    async def test_restart_tool_returns_approval_without_calling_start(self) -> None:
+        api = FakeAPI({
+            "active": True,
+            "resource": "https://mcp.example.com/mcp",
+            "client_id": "https://client.example/client.json",
+            "api_token": "jli_" + "i" * 64,
+            "agent_id": "agt_demo",
+            "grant_id": "ogr_demo",
+            "user_id": "user_demo",
+            "org_id": "org-demo",
+            "scope": "runs:execute",
+            "expires_at": int(time.time()) + 300,
+        })
+
+        async def request(_token, method, path, **kwargs):
+            self.assertEqual(method, "POST")
+            self.assertEqual(path, "/pipelines/pipe_demo/restart-from-current")
+            raise JoinLayerAPIError(
+                403,
+                "approval_required",
+                "restart requires approval",
+                {
+                    "approval_url": "https://app.joinlayer.app/workspace/agents?approval=apr_1",
+                    "approval_id": "apr_1",
+                    "pipeline_revision": "2026-08-11T13:00:00Z",
+                    "warning": "Restarting from the current source position can deliver already delivered rows again.",
+                    "next_action": "Give the approval_url to a workspace administrator.",
+                },
+            )
+
+        api.request = AsyncMock(side_effect=request)
+        configured = settings(max_response_bytes=64 * 1024)
+        server = create_server(configured, api)
+        verifier = OAuthTokenVerifier(api, configured.public_url + "/mcp")
+        app = GatewayGuard(create_streamable_http_app(server, configured), configured, verifier)
+        with TestClient(app, base_url="https://mcp.example.com") as client:
+            called = _call_tool(
+                client,
+                "jlo_at_" + "a" * 64,
+                "restart_pipeline_from_current",
+                {"pipeline_id": "pipe_demo", "idempotency_key": "restart-demo-001", "options": {"mode": "realtime"}},
+                1,
+            )
+        self.assertEqual(called.status_code, 200, called.text)
+        result = called.json()["result"]["structuredContent"]
+        self.assertTrue(result["approval_required"])
+        self.assertEqual(result["approval_url"], "https://app.joinlayer.app/workspace/agents?approval=apr_1")
+        self.assertEqual(result["pipeline_revision"], "2026-08-11T13:00:00Z")
+        self.assertTrue(result["checkpoint_unchanged"])
+        self.assertIn("already delivered rows", result["warning"])
+
+    async def test_restart_tool_requires_run_start_scope(self) -> None:
+        api = FakeAPI({
+            "active": True,
+            "resource": "https://mcp.example.com/mcp",
+            "client_id": "https://client.example/client.json",
+            "api_token": "jli_" + "i" * 64,
+            "agent_id": "agt_demo",
+            "grant_id": "ogr_demo",
+            "user_id": "user_demo",
+            "org_id": "org-demo",
+            "scope": "runs:read",
+            "expires_at": int(time.time()) + 300,
+        })
+        configured = settings()
+        server = create_server(configured, api)
+        verifier = OAuthTokenVerifier(api, configured.public_url + "/mcp")
+        app = GatewayGuard(create_streamable_http_app(server, configured), configured, verifier)
+        with TestClient(app, base_url="https://mcp.example.com") as client:
+            called = client.post(
+                "/mcp",
+                headers={
+                    "Authorization": "Bearer " + "jlo_at_" + "a" * 64,
+                    "Accept": "application/json, text/event-stream",
+                    "Origin": "https://mcp.example.com",
+                    "MCP-Protocol-Version": "2026-07-28",
+                    "Mcp-Method": "tools/call",
+                    "Mcp-Name": "restart_pipeline_from_current",
+                },
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "restart_pipeline_from_current",
+                        "arguments": {"pipeline_id": "pipe_demo", "idempotency_key": "restart-demo-002", "options": {"mode": "realtime"}},
+                        "_meta": {
+                            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                            "io.modelcontextprotocol/clientCapabilities": {},
+                            "io.modelcontextprotocol/clientInfo": {"name": "restart-scope-test", "version": "1"},
+                        },
+                    },
+                },
+            )
+        self.assertEqual(called.status_code, 403, called.text)
+        self.assertIn("insufficient_scope", called.text)
+        api.request.assert_not_awaited()
 
 
 if __name__ == "__main__":

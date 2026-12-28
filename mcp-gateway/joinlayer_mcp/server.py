@@ -31,6 +31,8 @@ from .models import (
     PipelineDraft,
     PipelineDraftInput,
     PipelineDraftUpdateInput,
+    RestartRunOptions,
+    RestartRunOptionsInput,
     StartRunOptionsInput,
 )
 
@@ -384,6 +386,46 @@ def create_server(settings: Settings, api: JoinLayerAPI | None = None) -> MCPSer
         )
         return _pipeline_detail_contract(result, draft=True)
 
+    @mcp.tool(annotations=WRITE_ADDITIVE)
+    async def request_pipeline_deletion(pipeline_id: str, idempotency_key: str) -> dict[str, Any]:
+        """Request deletion of one pipeline. Returns a short-lived confirmation_url for a workspace admin. This tool never calls DELETE and never deletes the pipeline itself. Give the URL to the user and poll get_pipeline_deletion_status."""
+        return await call(
+            "POST",
+            "/agent-pipeline-deletion-requests",
+            body={"pipeline_id": _resource_id(pipeline_id)},
+            idempotency_key=idempotency_key,
+            tool_name="request_pipeline_deletion",
+        )
+
+    @mcp.tool(annotations=READ_ONLY)
+    async def get_pipeline_deletion_status(deletion_request_id: str) -> dict[str, Any]:
+        """Poll one pipeline deletion request. Status deleted means the confirmed object is gone. Do not call DELETE."""
+        return await call(
+            "GET",
+            f"/agent-pipeline-deletion-requests/{_resource_id(deletion_request_id)}",
+            tool_name="get_pipeline_deletion_status",
+        )
+
+    @mcp.tool(annotations=WRITE_ADDITIVE)
+    async def request_connection_deletion(connection_id: str, idempotency_key: str) -> dict[str, Any]:
+        """Request deletion of one connection. Returns a short-lived confirmation_url for a workspace admin. This tool never calls DELETE. Give the URL to the user and poll get_connection_deletion_status."""
+        return await call(
+            "POST",
+            "/agent-connection-deletion-requests",
+            body={"connection_id": _resource_id(connection_id)},
+            idempotency_key=idempotency_key,
+            tool_name="request_connection_deletion",
+        )
+
+    @mcp.tool(annotations=READ_ONLY)
+    async def get_connection_deletion_status(deletion_request_id: str) -> dict[str, Any]:
+        """Poll one connection deletion request. If a pipeline still uses the connection, the result names that pipeline. Do not call DELETE."""
+        return await call(
+            "GET",
+            f"/agent-connection-deletion-requests/{_resource_id(deletion_request_id)}",
+            tool_name="get_connection_deletion_status",
+        )
+
     @mcp.tool(annotations=VALIDATE_EXTERNAL)
     async def validate_pipeline(pipeline_id: str) -> dict[str, Any]:
         """Run non-destructive pipeline checks and return stable issues, sections, and remediation actions."""
@@ -478,6 +520,50 @@ def create_server(settings: Settings, api: JoinLayerAPI | None = None) -> MCPSer
             tool_name="start_pipeline",
         )
 
+    @mcp.tool(annotations=WRITE_EXTERNAL)
+    async def restart_pipeline_from_current(
+        pipeline_id: str,
+        idempotency_key: str,
+        options: RestartRunOptionsInput,
+        approval_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Restart a pipeline from the current source position. Already delivered rows may be delivered again. This is not resume: the saved checkpoint is discarded only after any required approval, and only when no run is active."""
+        payload = options.model_dump(exclude_none=True)
+        token = current_api_token()
+        try:
+            result = await api.request(
+                token,
+                "POST",
+                f"/pipelines/{_resource_id(pipeline_id)}/restart-from-current",
+                body=payload,
+                idempotency_key=_idempotency_key(idempotency_key),
+                approval_id=_resource_id(approval_id) if approval_id else None,
+                tool_name="restart_pipeline_from_current",
+            )
+        except JoinLayerAPIError as exc:
+            if exc.code == "approval_required":
+                details = exc.details if isinstance(exc.details, dict) else {}
+                return {
+                    "approval_required": True,
+                    "approval_url": details.get("approval_url"),
+                    "approval_id": details.get("approval_id"),
+                    "pipeline_revision": details.get("pipeline_revision"),
+                    "start_position": "current",
+                    "warning": details.get("warning")
+                    or "Restarting from the current source position can deliver already delivered rows again.",
+                    "next_action": details.get("next_action"),
+                    "checkpoint_unchanged": True,
+                }
+            details = f" Details: {json.dumps(exc.details, default=str)}" if exc.details is not None else ""
+            raise ValueError(f"{exc.code}: {exc.message}.{details}") from exc
+        if isinstance(result, dict):
+            result.setdefault("start_position", "current")
+            result.setdefault(
+                "warning",
+                "Restarting from the current source position can deliver already delivered rows again.",
+            )
+        return result
+
     @mcp.tool(annotations=READ_ONLY)
     async def list_pipeline_runs(pipeline_id: str) -> dict[str, Any]:
         """List recent runs and recovery state for a pipeline."""
@@ -524,6 +610,78 @@ def create_server(settings: Settings, api: JoinLayerAPI | None = None) -> MCPSer
         """Return workspace and per-pipeline usage attribution for an ISO-8601 date range."""
         return await call("GET", "/usage/report", params={"from": from_date, "to": to_date}, tool_name="get_usage_report")
 
+    @mcp.tool(annotations=READ_ONLY)
+    async def list_workspace_members() -> dict[str, Any]:
+        """List current workspace members and roles. Pending invitations are not members."""
+        return await call("GET", "/org/members", tool_name="list_workspace_members")
+
+    @mcp.tool(annotations=READ_ONLY)
+    async def get_workspace_member(user_id: str) -> dict[str, Any]:
+        """Get one current workspace member and role. Pending invitations are not members."""
+        return await call("GET", f"/org/members/{_resource_id(user_id)}", tool_name="get_workspace_member")
+
+    @mcp.tool(annotations=READ_ONLY)
+    async def list_workspace_invites() -> dict[str, Any]:
+        """List workspace invitations without invite secrets or acceptance tokens."""
+        return await call("GET", "/org/invites", tool_name="list_workspace_invites")
+
+    @mcp.tool(annotations=WRITE_ADDITIVE)
+    async def create_workspace_invite(email: str, role: str, idempotency_key: str) -> dict[str, Any]:
+        """Create a browser invitation for viewer, operator, or admin. Agents cannot invite or mutate the owner role. Returns invite_url and expires_at. Never ask for a password or verification code."""
+        normalized_email = email.strip().lower()
+        normalized_role = role.strip().lower()
+        if not normalized_email or "@" not in normalized_email:
+            raise ValueError("email must be a valid address")
+        if normalized_role not in {"viewer", "operator", "admin"}:
+            raise ValueError("role must be one of viewer, operator, or admin; owner invitations require a human owner in JoinLayer")
+        return await call(
+            "POST",
+            "/agent/workspace-invites",
+            body={"email": normalized_email, "role": normalized_role},
+            idempotency_key=idempotency_key,
+            tool_name="create_workspace_invite",
+        )
+
+    @mcp.tool(annotations=WRITE_DESTRUCTIVE)
+    async def revoke_workspace_invite(invite_id: str, idempotency_key: str) -> dict[str, Any]:
+        """Revoke a pending invitation so its browser URL can no longer be accepted."""
+        return await call(
+            "POST",
+            f"/org/invites/{_resource_id(invite_id)}/revoke",
+            idempotency_key=idempotency_key,
+            tool_name="revoke_workspace_invite",
+        )
+
+    @mcp.tool(annotations=WRITE_DESTRUCTIVE)
+    async def update_workspace_member_role(user_id: str, role: str, idempotency_key: str) -> dict[str, Any]:
+        """Change one member role among viewer, operator, and admin. Agents cannot grant, downgrade, or remove owner access."""
+        normalized_role = role.strip().lower()
+        if normalized_role not in {"viewer", "operator", "admin"}:
+            raise ValueError("role must be one of viewer, operator, or admin; owner changes require a human owner in JoinLayer")
+        return await call(
+            "PUT",
+            f"/org/members/{_resource_id(user_id)}",
+            body={"role": normalized_role},
+            idempotency_key=idempotency_key,
+            tool_name="update_workspace_member_role",
+        )
+
+    @mcp.tool(annotations=WRITE_DESTRUCTIVE)
+    async def remove_workspace_member(user_id: str, idempotency_key: str) -> dict[str, Any]:
+        """Remove one workspace member. Agents cannot remove an owner; a human owner must do that in JoinLayer."""
+        return await call(
+            "DELETE",
+            f"/org/members/{_resource_id(user_id)}",
+            idempotency_key=idempotency_key,
+            tool_name="remove_workspace_member",
+        )
+
+    @mcp.tool(annotations=READ_ONLY)
+    async def get_workspace_creation_handoff(name: str | None = None) -> dict[str, Any]:
+        """Return the existing create-workspace page for a signed-in user with no organization. Does not create a workspace."""
+        _ = name
+        return await call("GET", "/workspace-creation-handoff", tool_name="get_workspace_creation_handoff")
+
     @mcp.resource("joinlayer://concepts/execution-model")
     def execution_model() -> str:
         """Explain the safe JoinLayer pipeline lifecycle."""
@@ -567,7 +725,9 @@ def create_server(settings: Settings, api: JoinLayerAPI | None = None) -> MCPSer
         return (
             f"Diagnose JoinLayer run {run_id}. Fetch structured diagnostics, separate configuration/data failures "
             "from infrastructure recovery, explain the user-visible impact, and propose the least destructive fix. "
-            "Do not clear checkpoints or restart from current unless the user explicitly approves data-loss risk."
+            "Do not clear checkpoints through the checkpoint delete endpoint or an improvised API call. "
+            "If the user explicitly accepts that already delivered rows may be delivered again, use "
+            "restart_pipeline_from_current. start_pipeline remains resume-only."
         )
 
     return mcp

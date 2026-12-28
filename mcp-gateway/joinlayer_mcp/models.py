@@ -352,6 +352,14 @@ class PipelineDraftUpdate(PipelineDraft):
     )
 
 
+class RestartRunOptions(StrictModel):
+    mode: Literal["realtime"] = "realtime"
+    max_retries: int = Field(default=3, ge=0, le=5)
+    retry_backoff_ms: int = Field(default=1000, ge=100, le=30000)
+    requested_pool: str | None = Field(default=None, max_length=128)
+    resource_class: str | None = Field(default=None, max_length=128)
+
+
 class StartRunOptions(StrictModel):
     mode: Literal["one_time", "realtime", "realtime_with_backfill", "scheduled"]
     checkpoint_mode: Literal["resume"] = "resume"
@@ -424,5 +432,6 @@ def _inline_model_schema(model: type[BaseModel]) -> dict[str, Any]:
 PipelineDraftInput = Annotated[PipelineDraft, WithJsonSchema(_inline_model_schema(PipelineDraft))]
 PipelineDraftUpdateInput = Annotated[PipelineDraftUpdate, WithJsonSchema(_inline_model_schema(PipelineDraftUpdate))]
 StartRunOptionsInput = Annotated[StartRunOptions, WithJsonSchema(_inline_model_schema(StartRunOptions))]
+RestartRunOptionsInput = Annotated[RestartRunOptions, WithJsonSchema(_inline_model_schema(RestartRunOptions))]
 ConnectionSetupDraftInput = Annotated[ConnectionSetupDraft, WithJsonSchema(_inline_model_schema(ConnectionSetupDraft))]
 ActivityQueryInput = Annotated[ActivityQuery, WithJsonSchema(_inline_model_schema(ActivityQuery))]

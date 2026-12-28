@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.1.9 — 2026-12-28
+
+- Add approved restart from the current source position with
+  `restart_pipeline_from_current`, separate from `start_pipeline` resume.
+- Add member, invitation, and workspace-creation handoff tools. Agents may
+  invite or manage only `viewer`, `operator`, and `admin`; agents never invite,
+  promote, downgrade, or remove an `owner`.
+- Add deletion requests for one pipeline or one connection that return a
+  short-lived confirmation link for a workspace admin or owner, plus status
+  tools to poll the outcome.
+- Show the JoinLayer `checkout_url` returned with a capacity blocker, and
+  document the required `from_date` and `to_date` period of `get_usage_report`.
+
 ## 0.1.8 — 2026-11-10
 
 - Return a resubmittable `draft` from pipeline read and write tools so an agent
