@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.10 — 2026-12-29
+
+- Allow signed-in users without a workspace to use the onboarding tools,
+  including `get_workspace_creation_handoff`, while keeping all other tools
+  restricted to users with a workspace.
+- Return a structured result from `remove_workspace_member` when the API
+  responds with 204 No Content.
+
 ## 0.1.9 — 2026-12-28
 
 - Add approved restart from the current source position with

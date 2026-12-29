@@ -12,6 +12,7 @@ _CURRENT_API_TOKEN: ContextVar[str | None] = ContextVar("joinlayer_mcp_api_token
 _CURRENT_OAUTH_PRINCIPAL: ContextVar[str | None] = ContextVar("joinlayer_mcp_oauth_principal", default=None)
 _CURRENT_OAUTH_SCOPES: ContextVar[frozenset[str]] = ContextVar("joinlayer_mcp_oauth_scopes", default=frozenset())
 _CURRENT_OAUTH_ROLE: ContextVar[str | None] = ContextVar("joinlayer_mcp_oauth_role", default=None)
+_CURRENT_OAUTH_ORG_ID: ContextVar[str] = ContextVar("joinlayer_mcp_oauth_org_id", default="")
 
 
 def current_api_token() -> str:
@@ -65,6 +66,18 @@ def reset_current_oauth_role(context_token: Token[str | None]) -> None:
     _CURRENT_OAUTH_ROLE.reset(context_token)
 
 
+def current_oauth_org_id() -> str:
+    return _CURRENT_OAUTH_ORG_ID.get()
+
+
+def set_current_oauth_org_id(org_id: str) -> Token[str]:
+    return _CURRENT_OAUTH_ORG_ID.set(org_id)
+
+
+def reset_current_oauth_org_id(context_token: Token[str]) -> None:
+    _CURRENT_OAUTH_ORG_ID.reset(context_token)
+
+
 @dataclass(frozen=True)
 class OAuthVerification:
     access: AccessToken
@@ -108,7 +121,6 @@ class OAuthTokenVerifier(TokenVerifier):
             or not client_id
             or not api_token.startswith("jli_")
             or not agent_id
-            or not org_id
             or not user_id
             or not grant_id
             or role not in {"viewer", "operator", "admin"}
@@ -116,6 +128,8 @@ class OAuthTokenVerifier(TokenVerifier):
         ):
             return None
         scopes = [scope for scope in str(principal.get("scope") or "").split() if scope]
+        if not org_id and not _onboarding_oauth_scopes(scopes):
+            return None
         access = AccessToken(
             token=token,
             client_id=client_id,
@@ -135,3 +149,7 @@ class OAuthTokenVerifier(TokenVerifier):
     async def verify_token(self, token: str) -> AccessToken | None:
         verification = await self.verify(token)
         return verification.access if verification is not None else None
+
+
+def _onboarding_oauth_scopes(scopes: list[str]) -> bool:
+    return bool(scopes) and all(scope == "workspace:read" for scope in scopes)

@@ -16,13 +16,16 @@ from pydantic import BaseModel
 from .api import MCP_CONTRACT_VERSION, JoinLayerAPIError
 from .auth import (
     OAuthTokenVerifier,
+    current_oauth_org_id,
     current_oauth_role,
     current_oauth_scopes,
     reset_current_api_token,
+    reset_current_oauth_org_id,
     reset_current_oauth_principal,
     reset_current_oauth_role,
     reset_current_oauth_scopes,
     set_current_api_token,
+    set_current_oauth_org_id,
     set_current_oauth_principal,
     set_current_oauth_role,
     set_current_oauth_scopes,
@@ -90,6 +93,14 @@ WORKSPACE_OVERVIEW_NON_ADMIN_SCOPES = tuple(
 
 SUPPORTED_SCOPES = tuple(dict.fromkeys(scope for scopes in TOOL_SCOPES.values() for scope in scopes))
 
+# Signed-in users without a workspace may authorize only these onboarding tools.
+# Every other tool remains workspace-scoped and still requires a non-empty org_id.
+ONBOARDING_TOOLS = frozenset({
+    "get_workspace_creation_handoff",
+    "get_workspace_context",
+    "list_connector_types",
+})
+
 
 class MCPToolAuthorizationMiddleware:
     """Publish per-tool OAuth metadata and enforce incremental authorization.
@@ -116,6 +127,17 @@ class MCPToolAuthorizationMiddleware:
             return await call_next(ctx)
         missing_scopes = tuple(scope for scope in required_scopes if scope not in current_oauth_scopes())
         if not missing_scopes:
+            if not current_oauth_org_id() and isinstance(name, str) and name not in ONBOARDING_TOOLS:
+                message = "This signed-in account has no workspace yet. Use get_workspace_creation_handoff and finish workspace creation in JoinLayer before calling workspace tools."
+                REJECTIONS.labels("workspace_required", "mcp").inc()
+                response_meta: dict[str, Any] = {}
+                if ctx.protocol_version == MCP_CONTRACT_VERSION:
+                    response_meta[SERVER_INFO_META_KEY] = dict(self.server_info)
+                return CallToolResult(
+                    content=[TextContent(type="text", text=message)],
+                    _meta=response_meta,
+                    isError=True,
+                )
             return await call_next(ctx)
 
         message = f"Additional authorization is required for scope{'s' if len(missing_scopes) != 1 else ''} {' '.join(missing_scopes)}"
@@ -302,6 +324,7 @@ class GatewayGuard:
         principal_context_token = None
         scopes_context_token = None
         role_context_token = None
+        org_context_token = None
         try:
             if path == "/mcp":
                 source_key = "ip:" + _client_ip(scope, headers, self.trust_proxy_headers)
@@ -359,6 +382,7 @@ class GatewayGuard:
                 principal_context_token = set_current_oauth_principal(verification.principal_key)
                 scopes_context_token = set_current_oauth_scopes(frozenset(access.scopes))
                 role_context_token = set_current_oauth_role(getattr(verification, "role", None))
+                org_context_token = set_current_oauth_org_id(str((access.claims or {}).get("org_id") or ""))
             elif path.startswith("/skills/"):
                 key = "ip:" + _client_ip(scope, headers, self.trust_proxy_headers)
                 allowed, retry_after = await self.anonymous_buckets.allow(key)
@@ -420,6 +444,8 @@ class GatewayGuard:
                         return
             await self._observe(scope, bounded_receive, send, method, route)
         finally:
+            if org_context_token is not None:
+                reset_current_oauth_org_id(org_context_token)
             if role_context_token is not None:
                 reset_current_oauth_role(role_context_token)
             if scopes_context_token is not None:

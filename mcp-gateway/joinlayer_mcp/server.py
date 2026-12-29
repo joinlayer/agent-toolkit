@@ -669,12 +669,16 @@ def create_server(settings: Settings, api: JoinLayerAPI | None = None) -> MCPSer
     @mcp.tool(annotations=WRITE_DESTRUCTIVE)
     async def remove_workspace_member(user_id: str, idempotency_key: str) -> dict[str, Any]:
         """Remove one workspace member. Agents cannot remove an owner; a human owner must do that in JoinLayer."""
-        return await call(
+        removed_user_id = _resource_id(user_id)
+        result = await call(
             "DELETE",
-            f"/org/members/{_resource_id(user_id)}",
+            f"/org/members/{removed_user_id}",
             idempotency_key=idempotency_key,
             tool_name="remove_workspace_member",
         )
+        if isinstance(result, dict):
+            return result
+        return {"removed": True, "user_id": removed_user_id}
 
     @mcp.tool(annotations=READ_ONLY)
     async def get_workspace_creation_handoff(name: str | None = None) -> dict[str, Any]:

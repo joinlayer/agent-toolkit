@@ -242,6 +242,57 @@ class OAuthTokenVerifierTests(unittest.IsolatedAsyncioTestCase):
         }), "https://mcp.example.com/mcp")
         self.assertIsNone(await missing_role.verify_token("jlo_at_" + "c" * 64))
 
+    async def test_accepts_active_onboarding_token_with_empty_org_id(self) -> None:
+        verifier = OAuthTokenVerifier(FakeAPI({
+            "active": True,
+            "resource": "https://mcp.example.com/mcp",
+            "client_id": "https://client.example/client.json",
+            "api_token": "jli_" + "i" * 64,
+            "agent_id": "agt_onboard",
+            "grant_id": "ogr_onboard",
+            "user_id": "user_new",
+            "org_id": "",
+            "role": "viewer",
+            "scope": "workspace:read",
+            "expires_at": int(time.time()) + 300,
+        }), "https://mcp.example.com/mcp")
+        verification = await verifier.verify("jlo_at_" + "a" * 64)
+        self.assertIsNotNone(verification)
+        assert verification is not None
+        self.assertEqual(verification.access.subject, "user_new")
+        self.assertEqual(verification.access.claims["org_id"], "")
+        self.assertEqual(verification.access.scopes, ["workspace:read"])
+
+        missing_scope = OAuthTokenVerifier(FakeAPI({
+            "active": True,
+            "resource": "https://mcp.example.com/mcp",
+            "client_id": "https://client.example/client.json",
+            "api_token": "jli_" + "i" * 64,
+            "agent_id": "agt_onboard",
+            "grant_id": "ogr_onboard",
+            "user_id": "user_new",
+            "org_id": "",
+            "role": "viewer",
+            "scope": "pipelines:read",
+            "expires_at": int(time.time()) + 300,
+        }), "https://mcp.example.com/mcp")
+        self.assertIsNone(await missing_scope.verify("jlo_at_" + "b" * 64))
+
+        inactive = OAuthTokenVerifier(FakeAPI({
+            "active": False,
+            "resource": "https://mcp.example.com/mcp",
+            "client_id": "https://client.example/client.json",
+            "api_token": "jli_" + "i" * 64,
+            "agent_id": "agt_onboard",
+            "grant_id": "ogr_onboard",
+            "user_id": "user_new",
+            "org_id": "",
+            "role": "viewer",
+            "scope": "workspace:read",
+            "expires_at": int(time.time()) + 300,
+        }), "https://mcp.example.com/mcp")
+        self.assertIsNone(await inactive.verify("jlo_at_" + "c" * 64))
+
     async def test_rejects_invalid_and_revoked_tokens_but_surfaces_api_outage(self) -> None:
         api = FakeAPI(error=JoinLayerAPIError(401, "unauthorized", "invalid bearer token"))
         self.assertIsNone(await OAuthTokenVerifier(api, "https://mcp.example.com/mcp").verify_token("jlo_at_" + "a" * 64))
@@ -1917,6 +1968,107 @@ class MCPProtocolTests(unittest.TestCase):
             [("GET", "/connections/conn_demo/catalog/schemas"), ("GET", "/connections/conn_demo/catalog/tables")],
         )
         self.assertEqual(api.request.await_args_list[1].kwargs["params"], {"schema": "public"})
+
+    def test_onboarding_oauth_token_can_call_workspace_creation_handoff(self) -> None:
+        class OnboardingAPI(FakeAPI):
+            async def _request(self, _token, method, path, **kwargs):
+                if method == "GET" and path == "/workspace-creation-handoff":
+                    return {
+                        "workspace_creation_url": "https://app.joinlayer.app/create-workspace",
+                        "creates_workspace": False,
+                        "next_action": "Open this JoinLayer page, choose a workspace name, and submit the form.",
+                    }
+                return await super()._request(_token, method, path, **kwargs)
+
+        api = OnboardingAPI({
+            "active": True,
+            "resource": "https://mcp.example.com/mcp",
+            "client_id": "https://client.example/client.json",
+            "api_token": "jli_" + "i" * 64,
+            "agent_id": "agt_onboard",
+            "grant_id": "ogr_onboard",
+            "user_id": "user_new",
+            "org_id": "",
+            "role": "viewer",
+            "scope": "workspace:read",
+            "expires_at": int(time.time()) + 300,
+        })
+        configured = settings(max_response_bytes=64 * 1024)
+        server = create_server(configured, api)
+        app = GatewayGuard(
+            create_streamable_http_app(server, configured),
+            configured,
+            OAuthTokenVerifier(api, configured.public_url + "/mcp"),
+        )
+        with TestClient(app, base_url="https://mcp.example.com") as client:
+            result = _tool_result(self, _call_tool(
+                client,
+                "jlo_at_" + "a" * 64,
+                "get_workspace_creation_handoff",
+                {},
+                1,
+            ))
+            blocked = _call_tool(client, "jlo_at_" + "a" * 64, "list_workspace_members", {}, 2)
+            inactive = TestClient(
+                GatewayGuard(
+                    create_streamable_http_app(create_server(configured, FakeAPI({"active": False})), configured),
+                    configured,
+                    OAuthTokenVerifier(FakeAPI({"active": False}), configured.public_url + "/mcp"),
+                ),
+                base_url="https://mcp.example.com",
+            )
+            with inactive as inactive_client:
+                unauthorized = _call_tool(inactive_client, "jlo_at_" + "d" * 64, "get_workspace_creation_handoff", {}, 3)
+
+        self.assertEqual(result["workspace_creation_url"], "https://app.joinlayer.app/create-workspace")
+        self.assertFalse(result["creates_workspace"])
+        self.assertEqual(blocked.status_code, 403, blocked.text)
+        self.assertEqual(blocked.json()["error"]["code"], "insufficient_scope")
+        self.assertEqual(unauthorized.status_code, 401, unauthorized.text)
+
+    def test_remove_workspace_member_accepts_empty_204_and_json_payloads(self) -> None:
+        class MemberDeleteAPI(FakeAPI):
+            def __init__(self, principal: dict, payload):
+                super().__init__(principal)
+                self.payload = payload
+
+            async def _request(self, _token, method, path, **kwargs):
+                if method == "DELETE" and path == "/org/members/user_member":
+                    return self.payload
+                return await super()._request(_token, method, path, **kwargs)
+
+        principal = {
+            "active": True,
+            "resource": "https://mcp.example.com/mcp",
+            "client_id": "https://client.example/client.json",
+            "api_token": "jli_" + "i" * 64,
+            "agent_id": "agt_demo",
+            "grant_id": "ogr_demo",
+            "user_id": "user_demo",
+            "org_id": "org-demo",
+            "scope": "members:write",
+            "expires_at": int(time.time()) + 300,
+        }
+        configured = settings(max_response_bytes=64 * 1024)
+        for payload, expected in (
+            (None, {"removed": True, "user_id": "user_member"}),
+            ({"removed": True, "user_id": "user_member"}, {"removed": True, "user_id": "user_member"}),
+        ):
+            api = MemberDeleteAPI(principal, payload)
+            app = GatewayGuard(
+                create_streamable_http_app(create_server(configured, api), configured),
+                configured,
+                OAuthTokenVerifier(api, configured.public_url + "/mcp"),
+            )
+            with TestClient(app, base_url="https://mcp.example.com") as client:
+                result = _tool_result(self, _call_tool(
+                    client,
+                    "jlo_at_" + "a" * 64,
+                    "remove_workspace_member",
+                    {"user_id": "user_member", "idempotency_key": "remove-member-1"},
+                    1,
+                ))
+            self.assertEqual(result, expected)
 
     def test_pipeline_deletion_request_returns_confirmation_without_secret_fields(self) -> None:
         class DeletionAPI(FakeAPI):
